@@ -25,6 +25,21 @@ def get_local_ip() -> str:
         return "127.0.0.1"
 
 
+def resolve_shared_path(filename: str) -> str:
+    """Return the absolute path of `filename` inside SHARED_DIR.
+
+    Raises ValueError if the name is empty or resolves outside SHARED_DIR
+    (e.g. '../../etc/passwd', absolute paths, or drive-letter paths).
+    """
+    if not filename or "\x00" in filename:
+        raise ValueError("Invalid filename")
+    base = os.path.realpath(SHARED_DIR)
+    target = os.path.realpath(os.path.join(base, filename))
+    if target == base or os.path.commonpath([base, target]) != base:
+        raise ValueError("Invalid filename")
+    return target
+
+
 def format_file_size(size_bytes: int) -> str:
     """Format file size in human-readable units."""
     if size_bytes == 0:

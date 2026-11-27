@@ -69,7 +69,11 @@ class GhostShareEngine:
         return False
 
     def _shred_file(self, filename: str, shared_dir: str):
-        file_path = os.path.join(shared_dir, filename)
+        base = os.path.realpath(shared_dir)
+        file_path = os.path.realpath(os.path.join(base, filename))
+        if os.path.commonpath([base, file_path]) != base or file_path == base:
+            print(f"Refusing to shred path outside shared dir: {filename}")
+            return
         try:
             if os.path.exists(file_path):
                 size = os.path.getsize(file_path)
