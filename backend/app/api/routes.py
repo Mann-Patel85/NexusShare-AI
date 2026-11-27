@@ -6,13 +6,15 @@ from typing import List, Optional, Dict, Any
 
 from fastapi import APIRouter, Request, File, UploadFile, HTTPException, Query, WebSocket, WebSocketDisconnect, Body
 from fastapi.responses import HTMLResponse, FileResponse
+from starlette.background import BackgroundTask
 
 from app.core.config import (
     SHARED_DIR,
     FRONTEND_DIST,
     get_local_ip,
     format_file_size,
-    get_file_category
+    get_file_category,
+    resolve_shared_path
 )
 from app.services.document_classifier import (
     classifier_engine,
@@ -33,6 +35,14 @@ from app.services.ghost_share import ghost_engine
 from app.services.storage_dedup import dedup_engine
 
 router = APIRouter()
+
+
+def safe_path(filename: str) -> str:
+    """Resolve a client-supplied filename inside SHARED_DIR or reject with 400."""
+    try:
+        return resolve_shared_path(filename)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid filename")
 
 
 # --- WEBSOCKET REAL-TIME NETWORK MONITORING ---
@@ -128,7 +138,8 @@ def list_files(search: Optional[str] = Query(None)):
 @router.post("/upload")
 async def upload_file(file: UploadFile = File(...)):
     os.makedirs(SHARED_DIR, exist_ok=True)
-    file_location = os.path.join(SHARED_DIR, file.filename)
+    file.filename = os.path.basename((file.filename or "").replace("\\", "/"))
+    file_location = safe_path(file.filename)
     
     with open(file_location, "wb+") as file_object:
         shutil.copyfileobj(file.file, file_object)
@@ -167,7 +178,7 @@ async def upload_file(file: UploadFile = File(...)):
 
 @router.get("/api/files/{filename:path}/details")
 def get_file_ml_details(filename: str):
-    file_path = os.path.join(SHARED_DIR, filename)
+    file_path = safe_path(filename)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -191,6 +202,7 @@ def get_file_ml_details(filename: str):
 
 @router.post("/api/files/{filename:path}/update-tags")
 async def update_tags(filename: str, payload: Dict[str, Any] = Body(...)):
+    safe_path(filename)
     new_tags = payload.get("tags", [])
     update_file_metadata(filename, {"tags": new_tags})
     
@@ -206,7 +218,7 @@ async def update_tags(filename: str, payload: Dict[str, Any] = Body(...)):
 
 @router.post("/api/files/{filename:path}/qa")
 def ask_document_question(filename: str, payload: Dict[str, Any] = Body(...)):
-    file_path = os.path.join(SHARED_DIR, filename)
+    file_path = safe_path(filename)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -263,6 +275,8 @@ async def push_file_to_peer(payload: Dict[str, Any] = Body(...)):
 
 @router.post("/api/files/{filename:path}/toggle-ghost")
 async def toggle_ghost_share(filename: str, payload: Dict[str, Any] = Body(...)):
+    if not os.path.isfile(safe_path(filename)):
+        raise HTTPException(status_code=404, detail="File not found")
     ttl_seconds = payload.get("ttl_seconds", 300)
     max_downloads = payload.get("max_downloads", 1)
 
@@ -343,6 +357,7 @@ def verify_face_download(payload: Dict[str, Any] = Body(...)):
 
 @router.post("/api/files/{filename:path}/toggle-biometric")
 async def toggle_biometric_protection(filename: str):
+    safe_path(filename)
     meta = get_file_metadata(filename)
     new_state = not meta.get("biometric_protected", False)
     update_file_metadata(filename, {"biometric_protected": new_state})
@@ -365,7 +380,7 @@ async def toggle_biometric_protection(filename: str):
 @router.get("/api/download/{filename:path}")
 @router.get("/download/{filename:path}")
 async def download_file(filename: str, token: Optional[str] = Query(None)):
-    file_path = os.path.join(SHARED_DIR, filename)
+    file_path = safe_path(filename)
     if not os.path.exists(file_path) or not os.path.isfile(file_path):
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -377,22 +392,23 @@ async def download_file(filename: str, token: Optional[str] = Query(None)):
                 detail="Biometric facial verification required to access this protected file."
             )
 
-    response = FileResponse(path=file_path, filename=filename)
+    async def after_download():
+        # Runs only after the response body has been fully sent, so the
+        # client receives the real file before a ghost share is shredded.
+        shredded = ghost_engine.check_and_handle_download_destruct(filename, SHARED_DIR)
+        if shredded:
+            await ws_manager.broadcast({
+                "type": "ghost_expired",
+                "filename": filename,
+                "message": f"Ghost Share '{filename}' was shredded immediately after download."
+            })
 
-    shredded = ghost_engine.check_and_handle_download_destruct(filename, SHARED_DIR)
-    if shredded:
-        asyncio.create_task(ws_manager.broadcast({
-            "type": "ghost_expired",
-            "filename": filename,
-            "message": f"Ghost Share '{filename}' was shredded immediately after download."
-        }))
-
-    return response
+    return FileResponse(path=file_path, filename=filename, background=BackgroundTask(after_download))
 
 
 @router.delete("/api/files/{filename:path}")
 async def delete_file(filename: str):
-    file_path = os.path.join(SHARED_DIR, filename)
+    file_path = safe_path(filename)
     if os.path.exists(file_path) and os.path.isfile(file_path):
         os.remove(file_path)
         delete_file_metadata(filename)
